@@ -62,6 +62,12 @@ Exiting the session on screen doesn't end `tmux-main`: it sets tmux's global
 `detach-on-destroy off`, so the client moves to the most recently active session
 instead of detaching. (Global, so other clients on the same server behave the same.)
 
+Below the sessions, a **limits** section lists each account's
+[usage limits](../../README.md#usage-limits), e.g.
+`claude-work1  5h 93% 39m  wk 74% 2d` (yellow from 70%, red from 90%). It reads them
+from agistry at most once a minute, in the background, using `~/.config/agistry/client.env`,
+and hides while you filter.
+
 Debug with `tmux-sidebar --list`, or `tmux list-panes -a -F '#{session_name} #{@agent_kind}/#{@agent_state}'`.
 
 ## How it works
