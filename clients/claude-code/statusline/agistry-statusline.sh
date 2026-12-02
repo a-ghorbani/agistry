@@ -67,9 +67,10 @@ report_usage() {
   (
     [ -f "$HOME/.config/agistry/client.env" ] && . "$HOME/.config/agistry/client.env"
     url="${AGISTRY_URL:-http://127.0.0.1:7070}"
-    # The default profile keeps its account in ~/.claude.json, others inside the profile.
+    # The default profile keeps its account in ~/.claude.json (a ~/.claude/.claude.json
+    # may exist too, left over, without one); other profiles keep it inside the profile.
     cfg="$profile/.claude.json"
-    [ -f "$cfg" ] || { [ "$profile" = "$HOME/.claude" ] && cfg="$HOME/.claude.json"; }
+    [ "$profile" = "$HOME/.claude" ] && [ -f "$HOME/.claude.json" ] && cfg="$HOME/.claude.json"
     acct="$(jq -r '.oauthAccount.accountUuid // empty' "$cfg" 2>/dev/null)"
     plan="$(jq -r '.oauthAccount.userRateLimitTier // empty' "$cfg" 2>/dev/null)"
     plan="${plan#default_}"; plan="${plan#claude_}"; plan="${plan//_/ }"
