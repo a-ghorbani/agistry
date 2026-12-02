@@ -129,6 +129,8 @@ func routes() http.Handler {
 	mux.HandleFunc("/resources/claim", auth(handleResourceClaim))
 	mux.HandleFunc("/resources/renew", auth(handleResourceRenew))
 	mux.HandleFunc("/resources/release", auth(handleResourceRelease))
+	mux.HandleFunc("/usage", auth(handleUsage))
+	mux.HandleFunc("/usage/report", auth(handleUsageReport))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok\n")) })
 	mux.HandleFunc("/", handleUI) // unauthenticated page shell; data calls carry the token
 	return mux
@@ -207,6 +209,9 @@ CREATE TABLE IF NOT EXISTS operator_threads (
 CREATE INDEX IF NOT EXISTS idx_operator_threads_ts ON operator_threads(channel, thread_ts);
 `)
 	if err != nil {
+		return err
+	}
+	if err := initUsageSchema(); err != nil {
 		return err
 	}
 	return ensureOperator(now())
@@ -804,6 +809,7 @@ func reapOnce(t int64) {
 		log.Printf("reaper dead-letter gc: %v", err)
 	}
 	reapResources(t)
+	reapUsage(t)
 }
 
 func reaper() {
