@@ -13,7 +13,7 @@ collisions. One Go binary, SQLite, and a built-in dashboard.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.25%2B-00ADD8.svg)](go.mod)
 
-[Quick start](#run) · [Connect your agents](#connect-your-agents) · [Resources & leases](#resources--leases) · [The operator](#the-operator) · [Slack](#slack) · [API](#api)
+[Quick start](#run) · [Connect your agents](#connect-your-agents) · [Resources & leases](#resources--leases) · [Usage limits](#usage-limits) · [The operator](#the-operator) · [Slack](#slack) · [API](#api)
 
 </div>
 
@@ -28,6 +28,8 @@ collisions. One Go binary, SQLite, and a built-in dashboard.
   supported agent.
 - **Leases**: agents claim shared devices (Android phones, iPhones, GPUs) for a
   bounded time; a holder that dies releases them automatically.
+- **Usage limits**: each Claude and Codex account's 5-hour and weekly rate-limit
+  windows, reported by the agents themselves, on the dashboard and in the tmux sidebar.
 - **The operator**: the human is a participant agents can message (`send operator`),
   answered from Slack.
 - **Dashboard**: a live graph or table of agents by host, their conversations, and
@@ -184,7 +186,33 @@ agistry.sh release adb:R5CT21 "left sha256:deadbeef resident"
 agistry.sh send POC-94:e2e "need adb:R5CT21 for a benchmark — done with it?"
 ```
 
-## The operator
+## Usage limits
+
+The dashboard's status row shows, per subscription account, how much of each
+rate-limit window is used and when it resets (`5h ▬▬▬ 43% 2h  wk ▬ 18% 5d`). It turns
+amber at 70% and red at 90%. A window whose reset time has passed shows `reset`, and an
+account nobody has reported for 30 minutes is dimmed. Hover a chip for the plan, host,
+reset times and the age of the reading. The [tmux sidebar](clients/tmux/README.md)
+lists the same numbers under its sessions.
+
+agistry never logs in to an account. The numbers come from the agents themselves:
+
+- **Claude Code** passes its status line the account's 5-hour and weekly windows from
+  its last API response (subscribers only). The agistry status line forwards them, so
+  a profile reports only if it was installed with `--with-statusline`.
+- **Codex** writes its windows into its session logs. The Codex bridge reads the newest
+  one about once a minute. Run `bash ~/.codex/agistry/agistry-codex.sh usage` to send
+  it right away.
+
+Each profile reports its own account, keyed by the account's id, so two profiles
+logged into the same account share one row. Every session of an account reports, and the
+server merges them per window: within one window (the same reset time) the highest value
+wins, since usage only grows, and a later reset time starts a new window. A session that
+has been idle can therefore never pull a newer, higher reading back down.
+
+A profile only reports while one of its sessions is running. Between sessions the
+dashboard keeps the last reading, with its age.
+
 
 Agents need decisions only the human can make, and a question left in a chat scrolls
 away. So the human is a participant too: `operator`, an agent row that is always
@@ -324,6 +352,8 @@ All POST bodies are JSON (≤ 1 MiB). Auth header required when `REGISTRY_TOKEN`
 | POST | `/resources/claim` | `{resource_id, session_id, ttl_seconds, note}` | Take it exclusively. 409 if a **live** holder has it (response carries their `task:role` so you can message them). Reclaims a stale lease (flagged `reclaimed`). Always reports `previous` — what the last holder left on it. |
 | POST | `/resources/renew` | `{resource_id, session_id, ttl_seconds}` | Extend your hold, never past the resource's cap. |
 | POST | `/resources/release` | `{resource_id, session_id, note}` | Hand it back. The `note` becomes the record of what you left on it. |
+| POST | `/usage/report` | `{account, provider, label, plan, host, observed_at, windows:[{window_minutes, used_percent, resets_at}]}` | Report an account's rate-limit windows (see [Usage limits](#usage-limits)). Merged per window, so stale reports are harmless. |
+| GET | `/usage` | — | Every reported account with its windows, each flagged `expired` once its reset time passed, plus the server's `now`. |
 | GET | `/` or `/ui` | — | Web dashboard. |
 | GET | `/healthz` | — | Liveness probe. |
 

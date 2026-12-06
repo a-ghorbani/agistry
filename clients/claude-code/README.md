@@ -99,6 +99,11 @@ existing one is kept and the label is appended to its output: `<yours> │ 🏷 
 An older copy of this script is replaced instead, so the label doesn't show twice.
 Codex has no equivalent: its status line takes built-in items only.
 
+The status line also forwards the account's usage limits to agistry (the 5-hour and
+weekly windows Claude Code hands it), so a profile's limits show on the dashboard only
+if it has the status line. It sends them when they change, otherwise at most every 5
+minutes per profile, in the background. See [Usage limits](../../README.md#usage-limits).
+
 ### Files
 
 Per profile (`~/.claude`, or `$CLAUDE_DIR`):

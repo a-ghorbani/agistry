@@ -86,6 +86,7 @@ Optional, in `~/.config/agistry/client.env`:
 | `AGISTRY_HEARTBEAT_SEC` | `120` | Heartbeat interval |
 | `AGISTRY_CODEX_POLL_SEC` | `4` | Inbox poll interval |
 | `AGISTRY_CODEX_BIN` | `codex` | Codex CLI to use |
+| `AGISTRY_USAGE_SEC` | `60` | How often the bridge checks the session logs for [usage limits](../../README.md#usage-limits) |
 | `AGISTRY_STATE_DIR` | `~/.config/agistry/state` | Local state |
 
 The bridge's files (`bridge.log`, lock, `receipts.sqlite` holding message ids only)
@@ -94,6 +95,14 @@ the next SessionStart. To watch it, run it in the foreground:
 
 ```bash
 bash ~/.codex/agistry/agistry-codex.sh bridge
+```
+
+The bridge also reports this Codex home's usage limits: the newest rate-limit record in
+its session logs, with the account id read from `auth.json` (nothing else is read from
+it). To send it now, or to see whether there is one:
+
+```bash
+bash ~/.codex/agistry/agistry-codex.sh usage
 ```
 
 The installer also sets up the host's [resource providers](../providers/README.md) as

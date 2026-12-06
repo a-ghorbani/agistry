@@ -199,6 +199,45 @@ list_sessions() {
     <(printf '%s\n' "$panes")
 }
 
+# Usage limits of the subscription accounts agistry knows (GET /usage), as rows under a
+# "limits" header: "  claude-work1  5h 93% 40m  wk 74% 2d". Fetched at most once a
+# minute, in the background, into a cache the 2s reload reads, so a slow or absent
+# registry never stalls the list.
+USAGE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/agistry/usage-rows"
+refresh_usage() {
+  local dir="${USAGE_CACHE%/*}" lock="$USAGE_CACHE.lock"
+  mkdir -p "$dir" 2>/dev/null || return
+  [[ -f "$USAGE_CACHE" && -z "$(find "$USAGE_CACHE" -mmin +1 2>/dev/null)" ]] && return
+  command -v curl >/dev/null && command -v jq >/dev/null || return
+  mkdir "$lock" 2>/dev/null || { [[ -n "$(find "$lock" -mmin +2 2>/dev/null)" ]] && rmdir "$lock"; return; }
+  (
+    [[ -f "$HOME/.config/agistry/client.env" ]] && . "$HOME/.config/agistry/client.env"
+    curl -sf --max-time 5 -H "X-Registry-Token: ${AGISTRY_TOKEN:-}" "${AGISTRY_URL:-http://127.0.0.1:7070}/usage" |
+      jq -r '
+        def name: if . == 300 then "5h" elif . == 10080 then "wk" elif . % 1440 == 0 then "\(. / 1440)d"
+                  elif . % 60 == 0 then "\(. / 60)h" else "\(.)m" end;
+        def left: if . < 3600 then "\((. / 60) | ceil)m" elif . < 172800 then "\((. / 3600) | round)h"
+                  else "\((. / 86400) | round)d" end;
+        .now as $now | .accounts[] |
+        (.windows | sort_by(.window_minutes) | map(
+          (.window_minutes | name) as $n |
+          if .expired or (.resets_at > 0 and .resets_at <= $now) then "\($n) \u001b[2mreset\u001b[0m"
+          else (.used_percent | round) as $p |
+            (if $p >= 90 then "1;31" elif $p >= 70 then "33" else "0" end) as $c |
+            "\($n) \u001b[\($c)m\($p)%\u001b[0m" + (if .resets_at > 0 then " \u001b[2m\(.resets_at - $now | left)\u001b[0m" else "" end)
+          end) | join("  ")) as $w |
+        ":\t  " + (if $now - .observed_at > 1800 then "\u001b[2m" else "" end) + (.label // .provider) + "\u001b[0m  " + $w' \
+      > "$USAGE_CACHE.tmp" && mv -f "$USAGE_CACHE.tmp" "$USAGE_CACHE"
+    rm -f "$USAGE_CACHE.tmp"; rmdir "$lock"
+  ) </dev/null >/dev/null 2>&1 &
+}
+usage_rows() {
+  refresh_usage
+  [[ -s "$USAGE_CACHE" ]] || return
+  printf ':\t\033[2m── limits\033[0m\n'
+  cat "$USAGE_CACHE"
+}
+
 # New detached session, shown in the main client. Its directory: the query, if it names
 # one (it is otherwise just a filter); else the highlighted row's project ($2); else ~.
 new_session() {
@@ -228,6 +267,7 @@ case "${1:-}" in
     exit ;;
   --list)
     list_sessions "${2:-}"
+    [[ -z "${2:-}" ]] && usage_rows               # not while filtering: it is not a session
     exit ;;
 esac
 
@@ -242,7 +282,7 @@ nav_binds() {
   printf '%s' "$out"
 }
 
-list_sessions | fzf \
+{ list_sessions; usage_rows; } | fzf \
   --ansi \
   --delimiter=$'\t' \
   --with-nth=2.. \

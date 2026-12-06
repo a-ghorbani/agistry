@@ -38,8 +38,27 @@
   button { cursor:pointer; }
   button:hover { background:var(--panel2); border-color:#3a3a40; }
   label.chk { display:flex; gap:6px; align-items:center; color:var(--muted); font-size:12px; user-select:none; }
+  .statusbar { display:flex; align-items:center; gap:4px 16px; flex-wrap:wrap; flex:none; padding:0 20px; }
+  .statusbar .status { padding:7px 0; }
   .status { padding:7px 20px; font-size:11.5px; color:var(--faint); flex:none; }
   .status.err { color:var(--red); }
+
+  /* ---- usage limits: one chip per subscription account ---- */
+  .limits { display:flex; gap:6px 18px; flex-wrap:wrap; align-items:center; margin-left:auto; padding:5px 0; }
+  .limits:empty { display:none; }
+  .lim { display:inline-flex; align-items:center; gap:8px; font-size:11.5px; color:var(--muted); cursor:default; }
+  .lim.stale { opacity:.55; }
+  .lim .who { color:var(--text); font-weight:500; white-space:nowrap; }
+  .lim .plan { color:var(--faint); }
+  .lim .win { display:inline-flex; align-items:center; gap:5px; font-variant-numeric:tabular-nums; }
+  .lim .wl { color:var(--faint); font-size:10.5px; letter-spacing:.04em; }
+  .meter { width:44px; height:5px; border-radius:3px; background:var(--border); overflow:hidden; flex:none; }
+  .meter i { display:block; height:100%; border-radius:3px; background:#cfd0d6; }
+  .meter.warn i { background:var(--amber); }
+  .meter.crit i { background:var(--red); }
+  .lim .pct { color:var(--text); min-width:26px; text-align:right; }
+  .lim .left { color:var(--faint); }
+  .lim .reset { color:var(--faint); font-style:italic; }
 
   /* ---- view toggle ---- */
   .viewtog { display:inline-flex; border:1px solid var(--border); border-radius:8px; overflow:hidden; background:var(--bg); }
@@ -257,7 +276,7 @@
   </select>
   <button id="refresh">Refresh</button>
 </header>
-<div id="status" class="status"></div>
+<div class="statusbar"><div id="status" class="status"></div><div id="limits" class="limits" aria-label="usage limits"></div></div>
 
 <main>
   <div id="graphView" class="view">
@@ -327,6 +346,8 @@
   var lastMessages = [];
   var lastResources = [];
   var resFetchedAt = 0;   // ms; see leaseLeft
+  var lastUsage = { accounts: [], now: 0 };
+  var usageFetchedAt = 0; // ms; reset countdowns run off the server clock, like leaseLeft
 
   function messagesFor(a){
     var sid = a.session_id;
@@ -1427,6 +1448,54 @@
   }
 
   // =====================================================================
+  //  USAGE LIMITS
+  // =====================================================================
+  var USAGE_STALE = 1800; // not confirmed for this long: dim it, it may have moved since
+
+  function windowName(m){
+    if (m === 300) return '5h';
+    if (m === 10080) return 'wk';
+    if (m % 1440 === 0) return (m/1440) + 'd';
+    if (m % 60 === 0) return (m/60) + 'h';
+    return m + 'm';
+  }
+  function windowLong(m){
+    return m === 10080 ? 'weekly' : windowName(m);
+  }
+  // seconds -> one short unit: "39m", "5h", "4d"
+  function short(s){
+    s = Math.max(0, s);
+    return s < 3600 ? Math.ceil(s/60) + 'm' : s < 172800 ? Math.round(s/3600) + 'h' : Math.round(s/86400) + 'd';
+  }
+  function usageNow(){ return lastUsage.now + (Date.now() - usageFetchedAt)/1000; }
+
+  function renderLimits(){
+    var el = document.getElementById('limits');
+    var t = usageNow();
+    el.innerHTML = (lastUsage.accounts || []).map(function(a){
+      var stale = t - a.observed_at > USAGE_STALE;
+      var tip = [a.label + (a.plan ? ' · ' + a.plan : '') + (a.host ? ' on ' + a.host : '')];
+      var wins = a.windows.slice().sort(function(x, y){ return x.window_minutes - y.window_minutes; }).map(function(w){
+        var left = w.resets_at ? w.resets_at - t : 0;
+        var reset = w.expired || (w.resets_at && left <= 0);
+        var pct = reset ? 0 : Math.round(w.used_percent);
+        var lvl = pct >= 90 ? ' crit' : pct >= 70 ? ' warn' : '';
+        tip.push(windowLong(w.window_minutes) + ': ' + (reset ? 'reset since last seen' :
+          pct + '% used' + (w.resets_at ? ', resets ' + new Date(w.resets_at*1000).toLocaleString([], {weekday:'short', hour:'2-digit', minute:'2-digit'}) + ' (in ' + dur(left) + ')' : '')));
+        return '<span class="win"><span class="wl">' + esc(windowName(w.window_minutes)) + '</span>' +
+          '<span class="meter' + lvl + '"><i style="width:' + pct + '%"></i></span>' +
+          (reset ? '<span class="reset">reset</span>'
+                 : '<span class="pct">' + pct + '%</span>' + (w.resets_at ? '<span class="left">' + esc(short(left)) + '</span>' : '')) +
+          '</span>';
+      }).join('');
+      tip.push('as of ' + rel(a.observed_at) + ' ago');
+      return '<span class="lim' + (stale ? ' stale' : '') + '" title="' + esc(tip.join('\n')) + '">' +
+        '<svg class="agent-logo" aria-hidden="true"><use href="#logo-' + esc(a.provider) + '"/></svg>' +
+        '<span class="who">' + esc(a.label || a.provider) + '</span>' + wins + '</span>';
+    }).join('');
+  }
+
+  // =====================================================================
   //  VIEW SWITCH + DATA LOAD
   // =====================================================================
   function applyView(){
@@ -1468,8 +1537,13 @@
       // an older server has no /resources; show agents anyway rather than failing the page
       fetch('/resources' + (gone.checked ? '?all=1' : ''), { headers: { 'X-Registry-Token': t } })
         .then(function(r){ return r.ok ? r.json() : {resources:[]}; })
-        .catch(function(){ return {resources:[]}; })
+        .catch(function(){ return {resources:[]}; }),
+      fetch('/usage', { headers: { 'X-Registry-Token': t } })
+        .then(function(r){ return r.ok ? r.json() : null; })
+        .catch(function(){ return null; })
     ]).then(function(res){
+      if (res[3]){ lastUsage = { accounts: res[3].accounts || [], now: res[3].now || Date.now()/1000 }; usageFetchedAt = Date.now(); }
+      renderLimits();
       lastAgents = res[0]; lastMessages = res[1].messages || [];
       lastResources = res[2].resources || []; resFetchedAt = Date.now();
       render();

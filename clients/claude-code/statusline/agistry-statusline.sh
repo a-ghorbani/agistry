@@ -35,6 +35,55 @@ fi
 state_dir="${AGISTRY_STATE_DIR:-$HOME/.config/agistry/state}"
 state_file="$state_dir/$sid.json"
 
+# Usage limits. For subscribers, Claude Code passes the status line the account's
+# rate-limit windows (.rate_limits.five_hour / .seven_day: used_percentage, resets_at)
+# from its last API response. Report them to agistry so the dashboard can show them.
+# Every session of a profile sees the same account, so this is throttled per profile:
+# sent when the numbers change, else at most every 5 minutes, and always in the
+# background so the status bar never waits on the network. The server merges reports
+# from all sessions, so it does not matter which one gets through.
+report_usage() {
+  command -v jq >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 || return 0
+  local windows profile usage_dir key last
+  windows="$(printf '%s' "$input" | jq -c '
+    def ts: if type == "number" then floor
+            elif type == "string" then ((.[0:19] + "Z") | fromdateiso8601? // 0)
+            else 0 end;
+    def win($m): select(.used_percentage != null)
+      | {window_minutes: $m, used_percent: .used_percentage, resets_at: ((.resets_at // 0) | ts)};
+    [(.rate_limits.five_hour // empty | win(300)), (.rate_limits.seven_day // empty | win(10080))]
+    | select(length > 0)' 2>/dev/null)"
+  [ -n "$windows" ] || return 0
+  # This script lives in <profile>/statusline, so its grandparent is the profile.
+  profile="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  usage_dir="$HOME/.config/agistry/usage"
+  mkdir -p "$usage_dir" 2>/dev/null || return 0
+  key="$usage_dir/claude-$(printf '%s' "$profile" | cksum | cut -d' ' -f1).json"
+  if [ -f "$key" ] && [ "$(cat "$key" 2>/dev/null)" = "$windows" ] &&
+     [ -z "$(find "$key" -mmin +5 2>/dev/null)" ]; then
+    return 0
+  fi
+  printf '%s' "$windows" > "$key" 2>/dev/null || return 0
+  (
+    [ -f "$HOME/.config/agistry/client.env" ] && . "$HOME/.config/agistry/client.env"
+    url="${AGISTRY_URL:-http://127.0.0.1:7070}"
+    # The default profile keeps its account in ~/.claude.json (a ~/.claude/.claude.json
+    # may exist too, left over, without one); other profiles keep it inside the profile.
+    cfg="$profile/.claude.json"
+    [ "$profile" = "$HOME/.claude" ] && [ -f "$HOME/.claude.json" ] && cfg="$HOME/.claude.json"
+    acct="$(jq -r '.oauthAccount.accountUuid // empty' "$cfg" 2>/dev/null)"
+    plan="$(jq -r '.oauthAccount.userRateLimitTier // empty' "$cfg" 2>/dev/null)"
+    plan="${plan#default_}"; plan="${plan#claude_}"; plan="${plan//_/ }"
+    host="$(hostname 2>/dev/null || echo unknown)"
+    label="$(basename "$profile")"; label="${label#.}"
+    [ -n "$acct" ] && acct="claude:$acct" || acct="claude:$host:$label"
+    body="$(jq -nc --arg a "$acct" --arg l "$label" --arg p "$plan" --arg h "$host" \
+      --argjson w "$windows" '{account:$a, provider:"claude", label:$l, plan:$p, host:$h, windows:$w}')"
+    curl -sf --max-time 5 -H "X-Registry-Token: ${AGISTRY_TOKEN:-}" "$url/usage/report" -d "$body"
+  ) </dev/null >/dev/null 2>&1 &
+}
+report_usage
+
 role=""
 task=""
 if [ -n "$sid" ] && [ -f "$state_file" ] && command -v jq >/dev/null 2>&1; then

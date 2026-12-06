@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Codex lifecycle adapter and queued mailbox bridge; Python standard library only."""
 
+import calendar
 import fcntl
 import base64
 import hashlib
@@ -202,6 +203,108 @@ class CodexProxy:
         self.proc.stdout.close()
 
 
+def iso_seconds(value):
+    """'2026-12-02T10:07:47.723Z' -> unix seconds, or 0."""
+    try:
+        return calendar.timegm(time.strptime(value[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (TypeError, ValueError):
+        return 0
+
+
+class UsageReporter:
+    """Report this Codex home's rate-limit windows to agistry.
+
+    Codex records them with every turn's token count in its session logs
+    (rate_limits.primary / .secondary: used_percent, window_minutes, resets_at). The
+    newest such record across the recently written logs is the account's current state;
+    the server merges reports, so which session it came from does not matter.
+    """
+
+    TAIL_BYTES = 256 * 1024
+
+    def __init__(self, codex_home, registry, interval=None):
+        self.home = Path(codex_home)
+        self.registry = registry
+        self.interval = float(interval if interval is not None else os.environ.get("AGISTRY_USAGE_SEC", "60"))
+        self.last_check = float("-inf")
+        self.last_sent = (None, float("-inf"))
+
+    def latest(self):
+        """(observed_at, rate_limits) of the newest token-count record, or None."""
+        files = []
+        for path in (self.home / "sessions").glob("*/*/*/rollout-*.jsonl"):
+            try:
+                files.append((path.stat().st_mtime, path))
+            except OSError:
+                pass
+        best = None
+        for _, path in sorted(files, reverse=True)[:3]:
+            found = self.from_log(path)
+            if found and (best is None or found[0] > best[0]):
+                best = found
+        return best
+
+    def from_log(self, path):
+        try:
+            with open(path, "rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, stream.tell() - self.TAIL_BYTES))
+                lines = stream.read().splitlines()
+        except OSError:
+            return None
+        for line in reversed(lines):
+            if b'"rate_limits"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue  # the first line of the tail may be cut
+            payload = record.get("payload") or {}
+            limits = payload.get("rate_limits")
+            # Other limit ids are separate buckets (e.g. per model); "codex" is the plan's.
+            if isinstance(limits, dict) and limits.get("limit_id") in (None, "codex"):
+                return iso_seconds(record.get("timestamp")), limits
+        return None
+
+    def body(self, observed_at, limits):
+        windows = []
+        for key in ("primary", "secondary"):
+            win = limits.get(key)
+            if not isinstance(win, dict) or win.get("used_percent") is None or not win.get("window_minutes"):
+                continue
+            resets_at = win.get("resets_at") or 0
+            if not resets_at and win.get("resets_in_seconds") is not None:  # older Codex
+                resets_at = observed_at + int(win["resets_in_seconds"])
+            windows.append({"window_minutes": int(win["window_minutes"]),
+                            "used_percent": float(win["used_percent"]), "resets_at": int(resets_at)})
+        if not windows:
+            return None
+        host = socket.gethostname()
+        label = self.home.name.lstrip(".") or "codex"
+        # Only the account id is read from auth.json; tokens never leave it.
+        account = ((read_json(self.home / "auth.json").get("tokens") or {}).get("account_id")) or ""
+        return {"account": "codex:" + account if account else "codex:" + host + ":" + label,
+                "provider": "codex", "label": label, "plan": limits.get("plan_type") or "",
+                "host": host, "observed_at": observed_at, "windows": windows}
+
+    def maybe_report(self, force=False):
+        now = time.monotonic()
+        if not force and now - self.last_check < self.interval:
+            return False
+        self.last_check = now
+        found = self.latest()
+        body = found and self.body(*found)
+        if not body:
+            return False
+        sent, at = self.last_sent
+        # The same record again: re-send only now and then, to keep it marked fresh.
+        if not force and sent == found and now - at < 300:
+            return False
+        self.registry.call("/usage/report", body)
+        self.last_sent = (found, now)
+        return True
+
+
 class Bridge:
     def __init__(self, state_dir=None, registry=None, codex=None):
         self.state_dir = Path(state_dir or os.environ.get(
@@ -217,6 +320,7 @@ class Bridge:
         self.last_reconcile = {}
         self.absent = set()
         self.journal = None
+        self.usage = UsageReporter(self.codex_home, self.registry)
 
     def open_journal(self):
         self.journal = sqlite3.connect(self.runtime / "receipts.sqlite")
@@ -334,6 +438,11 @@ class Bridge:
                             self.last_reconcile.clear()
                         self.tick(proxy.loaded())
                         retry = 1
+                        try:
+                            self.usage.maybe_report()
+                        except (OSError, ValueError, KeyError, TypeError):
+                            # Usage is a side show: never let it stall mail delivery.
+                            print("agistry: usage report failed", file=sys.stderr)
                         stopping.wait(float(os.environ.get("AGISTRY_CODEX_POLL_SEC", "4")))
                     except (OSError, ValueError, KeyError, RuntimeError, queue.Empty):
                         if proxy is not None:
@@ -391,6 +500,9 @@ def main():
     bridge = Bridge()
     if sys.argv[1:] == ["bridge"]:
         bridge.run()
+    elif sys.argv[1:] == ["usage"]:
+        sent = bridge.usage.maybe_report(force=True)
+        print("reported" if sent else "no Codex rate limits found")
     elif sys.argv[1:] == ["hook"]:
         try:
             bridge.hook(json.load(sys.stdin))
@@ -398,7 +510,7 @@ def main():
             # Hook failures must not prevent the user's Codex session from starting.
             pass
     else:
-        raise SystemExit("Usage: agistry-codex.sh hook|bridge")
+        raise SystemExit("Usage: agistry-codex.sh hook|bridge|usage")
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 import urllib.error
 
-from agistry_codex import Bridge, CodexProxy, atomic_json, read_json
+from agistry_codex import Bridge, CodexProxy, UsageReporter, atomic_json, read_json
 
 
 SID = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
@@ -328,3 +328,60 @@ class InstallTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UsageReporterTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / ".codex"
+        self.calls = []
+        registry = type("R", (), {"call": lambda _, path, body: self.calls.append((path, body))})()
+        self.usage = UsageReporter(self.home, registry, interval=0)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def log(self, day, name, records, mtime):
+        path = self.home / "sessions" / "2026" / "12" / day / ("rollout-" + name + ".jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+        os.utime(path, (mtime, mtime))
+
+    @staticmethod
+    def count(ts, primary, secondary=None, limit_id="codex"):
+        return {"timestamp": ts, "type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+            "limit_id": limit_id, "primary": primary, "secondary": secondary, "plan_type": "plus"}}}
+
+    def test_reports_newest_record_across_sessions(self):
+        atomic_json(self.home / "auth.json", {"tokens": {"account_id": "acct-1", "access_token": "secret"}})
+        weekly = {"used_percent": 9.0, "window_minutes": 10080, "resets_at": 1796808692}
+        self.log("01", "old", [self.count("2026-12-01T10:00:00Z", dict(weekly, used_percent=5.0))], 100)
+        self.log("02", "new", [{"type": "session_meta"}, self.count("2026-12-02T10:00:00.5Z", weekly),
+                               self.count("2026-12-02T10:00:01Z", {"used_percent": 70.0, "window_minutes": 60}, limit_id="other"),
+                               {"type": "response_item"}], 200)
+        self.assertTrue(self.usage.maybe_report())
+        path, body = self.calls[0]
+        self.assertEqual(path, "/usage/report")
+        self.assertEqual(body["account"], "codex:acct-1")
+        self.assertEqual(body["plan"], "plus")
+        self.assertEqual(body["observed_at"], 1796205600)
+        self.assertEqual(body["windows"], [{"window_minutes": 10080, "used_percent": 9.0, "resets_at": 1796808692}])
+        self.assertNotIn("secret", json.dumps(body))
+        # The same record again is not re-sent right away.
+        self.assertFalse(self.usage.maybe_report())
+
+    def test_five_hour_and_weekly_and_older_reset_field(self):
+        self.log("02", "s", [self.count("2026-12-02T10:00:00Z",
+                                         {"used_percent": 42.0, "window_minutes": 300, "resets_in_seconds": 600},
+                                         {"used_percent": 18.0, "window_minutes": 10080, "resets_at": 1796808692})], 200)
+        self.assertTrue(self.usage.maybe_report())
+        body = self.calls[0][1]
+        self.assertTrue(body["account"].startswith("codex:"))
+        self.assertEqual([w["window_minutes"] for w in body["windows"]], [300, 10080])
+        self.assertEqual(body["windows"][0]["resets_at"], 1796205600 + 600)
+
+    def test_nothing_to_report(self):
+        self.assertFalse(self.usage.maybe_report())
+        self.log("02", "s", [{"type": "session_meta"}], 200)
+        self.assertFalse(self.usage.maybe_report())
+        self.assertEqual(self.calls, [])
